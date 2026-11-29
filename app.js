@@ -47,7 +47,39 @@
   let favorites = loadFavorites();
   let disabledChannels = new Set();
   let heartbeatTimer = null;
+  const STREAM_TIMEOUT_MS = 20000;
+  let streamTimeout = null;
+  let playToken = 0; // bumped on every channel switch so stale callbacks are ignored
+  let awaitingTap = false;
   const viewerId = getViewerId();
+
+  function clearStreamTimeout() {
+    if (streamTimeout) clearTimeout(streamTimeout);
+    streamTimeout = null;
+  }
+
+  function failStream() {
+    clearStreamTimeout();
+    awaitingTap = false;
+    setPlayerStatus("Stream unavailable — try another channel", "error");
+  }
+
+  // Autoplay can be refused (no recent tap, iOS power saving, etc.). The stream
+  // is fine in that case; ask the viewer to press play rather than looking stuck.
+  function tryPlay(token) {
+    const p = el.video.play();
+    if (!p || !p.catch) return;
+    p.catch((err) => {
+      if (token !== playToken) return;
+      if (err && err.name === "NotAllowedError") {
+        awaitingTap = true;
+        clearStreamTimeout();
+        setPlayerStatus("Tap ▶ to play", "loading");
+      }
+      // AbortError = interrupted by a channel switch; real failures arrive via
+      // the error handlers or the timeout.
+    });
+  }
 
   function getViewerId() {
     let id = localStorage.getItem(VIEWER_ID_KEY);
@@ -91,7 +123,13 @@
       const res = await fetch(PLAYLIST_URL, { cache: "default" });
       if (!res.ok) throw new Error("HTTP " + res.status);
       const text = await res.text();
-      allChannels = IPTV.parseM3U(text).filter((c) => c.url);
+      // Browsers block http:// media on an https:// page (mixed content), so
+      // those channels can never play here; hide them instead of listing
+      // channels that always fail.
+      const secure = location.protocol === "https:";
+      allChannels = IPTV.parseM3U(text).filter(
+        (c) => c.url && (!secure || !/^http:\/\//i.test(c.url))
+      );
       buildCategoryList();
       setStatus("", false);
       applyFilters();
@@ -379,30 +417,41 @@
 
     const url = ch.url;
     const isM3U8 = /\.m3u8($|\?)/i.test(url) || url.includes("m3u8");
+    const token = ++playToken;
+
+    // If nothing has played after STREAM_TIMEOUT_MS the stream is dead,
+    // geo-blocked or refusing cross-site playback: say so instead of
+    // leaving "Loading…" on screen forever.
+    clearStreamTimeout();
+    streamTimeout = setTimeout(() => {
+      if (token !== playToken || awaitingTap) return;
+      failStream();
+    }, STREAM_TIMEOUT_MS);
 
     if (isM3U8 && window.Hls && Hls.isSupported()) {
       hls = new Hls({ maxBufferLength: 30 });
       hls.loadSource(url);
       hls.attachMedia(el.video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        el.video.play().catch(() => {});
+        if (token === playToken) tryPlay(token);
       });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
-        if (data.fatal) {
-          setPlayerStatus("Stream unavailable — try another channel", "error");
-        }
+        if (data.fatal && token === playToken) failStream();
       });
-    } else if (isM3U8 && el.video.canPlayType("application/vnd.apple.mpegurl")) {
-      el.video.src = url;
-      el.video.play().catch(() => {});
     } else {
       el.video.src = url;
-      el.video.play().catch(() => {});
+      tryPlay(token);
     }
 
-    el.video.onplaying = () => setPlayerStatus("", "", false);
+    el.video.onplaying = () => {
+      awaitingTap = false;
+      clearStreamTimeout();
+      setPlayerStatus("", "", false);
+    };
     el.video.onwaiting = () => setPlayerStatus("Buffering…", "loading");
-    el.video.onerror = () => setPlayerStatus("Stream unavailable — try another channel", "error");
+    el.video.onerror = () => {
+      if (token === playToken && el.video.getAttribute("src")) failStream();
+    };
 
     startHeartbeat(ch);
   }
@@ -417,6 +466,9 @@
   // Films (Internet Archive) and trailers (YouTube) play in an iframe instead
   // of the <video> element, but share the now-playing bar and viewer tracking.
   function playEmbed(item) {
+    playToken++;
+    clearStreamTimeout();
+    awaitingTap = false;
     if (disabledChannels.has(channelKey(item))) {
       setPlayerStatus("This title has been disabled by the admin", "error");
       return;
@@ -444,6 +496,9 @@
   }
 
   function stopPlayback(message) {
+    playToken++;
+    clearStreamTimeout();
+    awaitingTap = false;
     el.embedFrame.src = "about:blank";
     stopHeartbeat();
     if (hls) {
